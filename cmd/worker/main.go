@@ -13,11 +13,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// The workflow for now: three steps in order.
-// Later this will come from a workflow definition table.
+// Timing for the experiment. A step (12s) is deliberately longer than the lease (5s).
+const (
+	leaseDuration = 5 * time.Second  // how long a claim lasts without renewal
+	stepDuration  = 12 * time.Second // how long the pretend work takes
+	reapEvery     = 3 * time.Second  // how often a worker checks for expired leases
+)
+
 var steps = []string{"step1", "step2", "step3"}
 
-// nextStep returns the step after current, or "" if current is the last one.
 func nextStep(current string) string {
 	for i, s := range steps {
 		if s == current && i+1 < len(steps) {
@@ -27,8 +31,7 @@ func nextStep(current string) string {
 	return ""
 }
 
-// createRun inserts a run, its first event and its first task
-// in ONE transaction: all three are saved, or none are.
+// createRun saves a run, its first event and its first task in ONE transaction.
 func createRun(ctx context.Context, pool *pgxpool.Pool) (uuid.UUID, error) {
 	id := uuid.New()
 
@@ -65,12 +68,11 @@ func createRun(ctx context.Context, pool *pgxpool.Pool) (uuid.UUID, error) {
 	return id, nil
 }
 
-// claimTask atomically takes one queued task for this worker.
-// found is false when there was nothing to claim.
+// claimTask atomically takes one queued task and leases it for leaseDuration.
 func claimTask(ctx context.Context, pool *pgxpool.Pool, workerID string) (taskID, runID uuid.UUID, stepID string, found bool, err error) {
 	err = pool.QueryRow(ctx, `
 		UPDATE tasks SET status = 'leased', lease_owner = $1,
-		       lease_expires_at = now() + interval '30 seconds'
+		       lease_expires_at = now() + make_interval(secs => $2)
 		WHERE id = (
 		  SELECT id FROM tasks
 		  WHERE status = 'queued' AND visible_at <= now()
@@ -78,10 +80,10 @@ func claimTask(ctx context.Context, pool *pgxpool.Pool, workerID string) (taskID
 		  FOR UPDATE SKIP LOCKED
 		  LIMIT 1
 		)
-		RETURNING id, run_id, step_id`, workerID).Scan(&taskID, &runID, &stepID)
+		RETURNING id, run_id, step_id`, workerID, leaseDuration.Seconds()).Scan(&taskID, &runID, &stepID)
 
 	if errors.Is(err, pgx.ErrNoRows) {
-		return uuid.Nil, uuid.Nil, "", false, nil // nothing to claim is not an error
+		return uuid.Nil, uuid.Nil, "", false, nil
 	}
 	if err != nil {
 		return uuid.Nil, uuid.Nil, "", false, err
@@ -90,7 +92,6 @@ func claimTask(ctx context.Context, pool *pgxpool.Pool, workerID string) (taskID
 }
 
 // reapExpiredLeases returns tasks with expired leases to the queue.
-// It reports how many tasks it re-queued.
 func reapExpiredLeases(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	tag, err := pool.Exec(ctx, `
 		UPDATE tasks
@@ -105,9 +106,7 @@ func reapExpiredLeases(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// completeTask finishes a step in ONE transaction:
-// mark the task done, append STEP_COMPLETED, then either enqueue the
-// next step or complete the run. All of it commits, or none of it does.
+// completeTask finishes a step in ONE transaction (fenced by lease ownership).
 func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UUID, stepID, workerID string) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -115,7 +114,6 @@ func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UU
 	}
 	defer tx.Rollback(ctx)
 
-	// 1. only the current lease holder may complete the task
 	tag, err := tx.Exec(ctx,
 		`UPDATE tasks SET status = 'done'
 		 WHERE id = $1 AND status = 'leased' AND lease_owner = $2`,
@@ -127,7 +125,6 @@ func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UU
 		return errors.New("lost the lease: task is no longer owned by this worker")
 	}
 
-	// 2. next event number for this run
 	var seq int64
 	err = tx.QueryRow(ctx,
 		`SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run_id = $1`, runID).Scan(&seq)
@@ -142,7 +139,6 @@ func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UU
 		return err
 	}
 
-	// 3. schedule the next step, or finish the run
 	if next := nextStep(stepID); next != "" {
 		_, err = tx.Exec(ctx,
 			`INSERT INTO tasks (id, run_id, step_id, status, idempotency_key)
@@ -167,13 +163,45 @@ func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UU
 	return tx.Commit(ctx)
 }
 
-// runWorker loops forever: reap expired leases now and then,
-// claim a task, do the work, complete it.
-func runWorker(ctx context.Context, pool *pgxpool.Pool, workerID string) {
+// startHeartbeat renews the lease every leaseDuration/3 while work is running.
+// If the renewal affects 0 rows, this worker no longer owns the task, so it
+// calls onLost. The returned function stops the heartbeat.
+func startHeartbeat(ctx context.Context, pool *pgxpool.Pool, taskID uuid.UUID, workerID string, onLost func()) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(leaseDuration / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				tag, err := pool.Exec(ctx, `
+					UPDATE tasks
+					SET lease_expires_at = now() + make_interval(secs => $3)
+					WHERE id = $1 AND status = 'leased' AND lease_owner = $2`,
+					taskID, workerID, leaseDuration.Seconds())
+				if err != nil {
+					log.Println(workerID, "heartbeat error:", err)
+					continue
+				}
+				if tag.RowsAffected() == 0 {
+					onLost()
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+func runWorker(ctx context.Context, pool *pgxpool.Pool, workerID string, heartbeatOn bool) {
+	fmt.Println(workerID, "started; heartbeat on:", heartbeatOn)
 	lastReap := time.Now()
 	for {
-		// every 10s, return expired leases to the queue
-		if time.Since(lastReap) > 10*time.Second {
+		if time.Since(lastReap) > reapEvery {
 			n, err := reapExpiredLeases(ctx, pool)
 			if err != nil {
 				log.Println("reap error:", err)
@@ -190,12 +218,31 @@ func runWorker(ctx context.Context, pool *pgxpool.Pool, workerID string) {
 			continue
 		}
 		if !found {
-			time.Sleep(time.Second) // nothing to do, poll again shortly
+			time.Sleep(time.Second)
 			continue
 		}
 
 		fmt.Println(workerID, "working on", stepID, "of run", runID)
-		time.Sleep(2 * time.Second) // pretend work (later: an LLM or tool call)
+
+		workCtx, cancelWork := context.WithCancel(ctx)
+		stopHeartbeat := func() {}
+		if heartbeatOn {
+			stopHeartbeat = startHeartbeat(workCtx, pool, taskID, workerID, cancelWork)
+		}
+
+		lostLease := false
+		select {
+		case <-time.After(stepDuration): // the pretend work finished
+		case <-workCtx.Done(): // the heartbeat says we lost the task
+			lostLease = true
+		}
+		stopHeartbeat()
+		cancelWork()
+
+		if lostLease {
+			fmt.Println(workerID, "lost the lease on", stepID, "- abandoning it")
+			continue
+		}
 
 		if err := completeTask(ctx, pool, taskID, runID, stepID, workerID); err != nil {
 			log.Println(workerID, "complete error:", err)
@@ -251,7 +298,7 @@ func main() {
 			return
 		}
 		fmt.Println(workerID, "claimed task", taskID, "run", runID, "step", stepID)
-		time.Sleep(10 * time.Second) // pretend to work
+		time.Sleep(10 * time.Second)
 
 	case "reap":
 		n, err := reapExpiredLeases(ctx, pool)
@@ -265,8 +312,8 @@ func main() {
 		if len(os.Args) > 2 {
 			workerID = os.Args[2]
 		}
-		// the 30s timeout above would stop a long-running loop, so use a fresh context
-		runWorker(context.Background(), pool, workerID)
+		heartbeatOn := os.Getenv("HEARTBEAT") != "off"
+		runWorker(context.Background(), pool, workerID, heartbeatOn)
 
 	default:
 		fmt.Println("unknown command:", os.Args[1])
