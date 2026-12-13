@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,14 +15,26 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Timing for the experiment. A step (12s) is deliberately longer than the lease (5s).
+// Timing and retry settings (small values so experiments finish quickly).
 const (
-	leaseDuration = 5 * time.Second  // how long a claim lasts without renewal
-	stepDuration  = 12 * time.Second // how long the pretend work takes
-	reapEvery     = 3 * time.Second  // how often a worker checks for expired leases
+	leaseDuration = 5 * time.Second // how long a claim lasts without a heartbeat
+	stepDuration  = 4 * time.Second // how long the pretend work takes
+	reapEvery     = 3 * time.Second // how often a worker checks for expired leases
+
+	maxAttempts = 4                // after this many failed attempts the run fails
+	baseBackoff = 2 * time.Second  // delay before the 2nd attempt
+	maxBackoff  = 30 * time.Second // the delay never grows past this
 )
 
 var steps = []string{"step1", "step2", "step3"}
+
+// Task is one claimed unit of work.
+type Task struct {
+	ID      uuid.UUID
+	RunID   uuid.UUID
+	StepID  string
+	Attempt int
+}
 
 func nextStep(current string) string {
 	for i, s := range steps {
@@ -29,6 +43,26 @@ func nextStep(current string) string {
 		}
 	}
 	return ""
+}
+
+// backoffDelay doubles with each attempt (2s, 4s, 8s ...), capped, plus up to 25% jitter.
+func backoffDelay(attempt int) time.Duration {
+	d := baseBackoff << (attempt - 1)
+	if d > maxBackoff {
+		d = maxBackoff
+	}
+	jitter := time.Duration(rand.Int63n(int64(d) / 4))
+	return d + jitter
+}
+
+// appendEvent adds the next numbered event to a run's log, inside the caller's transaction.
+func appendEvent(ctx context.Context, tx pgx.Tx, runID uuid.UUID, eventType, stepID string, payload any) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO events (run_id, seq, type, step_id, payload)
+		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, $2::text, NULLIF($3::text, ''), $4::jsonb
+		FROM events WHERE run_id = $1::uuid`,
+		runID, eventType, stepID, payload)
+	return err
 }
 
 // createRun saves a run, its first event and its first task in ONE transaction.
@@ -47,10 +81,7 @@ func createRun(ctx context.Context, pool *pgxpool.Pool) (uuid.UUID, error) {
 		return uuid.Nil, err
 	}
 
-	_, err = tx.Exec(ctx,
-		"INSERT INTO events (run_id, seq, type) VALUES ($1, $2, $3)",
-		id, 1, "RUN_STARTED")
-	if err != nil {
+	if err := appendEvent(ctx, tx, id, "RUN_STARTED", "", nil); err != nil {
 		return uuid.Nil, err
 	}
 
@@ -68,9 +99,10 @@ func createRun(ctx context.Context, pool *pgxpool.Pool) (uuid.UUID, error) {
 	return id, nil
 }
 
-// claimTask atomically takes one queued task and leases it for leaseDuration.
-func claimTask(ctx context.Context, pool *pgxpool.Pool, workerID string) (taskID, runID uuid.UUID, stepID string, found bool, err error) {
-	err = pool.QueryRow(ctx, `
+// claimTask atomically takes one queued task and leases it. It returns nil when there is nothing to claim.
+func claimTask(ctx context.Context, pool *pgxpool.Pool, workerID string) (*Task, error) {
+	var t Task
+	err := pool.QueryRow(ctx, `
 		UPDATE tasks SET status = 'leased', lease_owner = $1,
 		       lease_expires_at = now() + make_interval(secs => $2)
 		WHERE id = (
@@ -80,15 +112,16 @@ func claimTask(ctx context.Context, pool *pgxpool.Pool, workerID string) (taskID
 		  FOR UPDATE SKIP LOCKED
 		  LIMIT 1
 		)
-		RETURNING id, run_id, step_id`, workerID, leaseDuration.Seconds()).Scan(&taskID, &runID, &stepID)
+		RETURNING id, run_id, step_id, attempt`,
+		workerID, leaseDuration.Seconds()).Scan(&t.ID, &t.RunID, &t.StepID, &t.Attempt)
 
 	if errors.Is(err, pgx.ErrNoRows) {
-		return uuid.Nil, uuid.Nil, "", false, nil
+		return nil, nil // nothing to claim is not an error
 	}
 	if err != nil {
-		return uuid.Nil, uuid.Nil, "", false, err
+		return nil, err
 	}
-	return taskID, runID, stepID, true, nil
+	return &t, nil
 }
 
 // reapExpiredLeases returns tasks with expired leases to the queue.
@@ -107,7 +140,7 @@ func reapExpiredLeases(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 }
 
 // completeTask finishes a step in ONE transaction (fenced by lease ownership).
-func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UUID, stepID, workerID string) error {
+func completeTask(ctx context.Context, pool *pgxpool.Pool, t *Task, workerID string) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -117,7 +150,7 @@ func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UU
 	tag, err := tx.Exec(ctx,
 		`UPDATE tasks SET status = 'done'
 		 WHERE id = $1 AND status = 'leased' AND lease_owner = $2`,
-		taskID, workerID)
+		t.ID, workerID)
 	if err != nil {
 		return err
 	}
@@ -125,42 +158,109 @@ func completeTask(ctx context.Context, pool *pgxpool.Pool, taskID, runID uuid.UU
 		return errors.New("lost the lease: task is no longer owned by this worker")
 	}
 
-	var seq int64
-	err = tx.QueryRow(ctx,
-		`SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run_id = $1`, runID).Scan(&seq)
-	if err != nil {
+	if err := appendEvent(ctx, tx, t.RunID, "STEP_COMPLETED", t.StepID, nil); err != nil {
 		return err
 	}
 
-	_, err = tx.Exec(ctx,
-		`INSERT INTO events (run_id, seq, type, step_id) VALUES ($1, $2, $3, $4)`,
-		runID, seq, "STEP_COMPLETED", stepID)
-	if err != nil {
-		return err
-	}
-
-	if next := nextStep(stepID); next != "" {
+	if next := nextStep(t.StepID); next != "" {
 		_, err = tx.Exec(ctx,
 			`INSERT INTO tasks (id, run_id, step_id, status, idempotency_key)
 			 VALUES ($1, $2, $3, 'queued', $4)`,
-			uuid.New(), runID, next, fmt.Sprintf("%s:%s", runID, next))
+			uuid.New(), t.RunID, next, fmt.Sprintf("%s:%s", t.RunID, next))
 		if err != nil {
 			return err
 		}
 	} else {
-		_, err = tx.Exec(ctx,
-			`INSERT INTO events (run_id, seq, type) VALUES ($1, $2, 'RUN_COMPLETED')`,
-			runID, seq+1)
-		if err != nil {
+		if err := appendEvent(ctx, tx, t.RunID, "RUN_COMPLETED", "", nil); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE runs SET status = 'completed' WHERE id = $1`, runID)
+		_, err = tx.Exec(ctx, `UPDATE runs SET status = 'completed' WHERE id = $1`, t.RunID)
 		if err != nil {
 			return err
 		}
 	}
 
 	return tx.Commit(ctx)
+}
+
+// failTask records a failed attempt in ONE transaction (fenced by lease ownership).
+// Below maxAttempts the task is re-queued after a backoff delay; on the last
+// attempt the task and the run are marked failed.
+func failTask(ctx context.Context, pool *pgxpool.Pool, t *Task, workerID string, stepErr error) (retrying bool, delay time.Duration, err error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	final := t.Attempt >= maxAttempts
+
+	var tag interface{ RowsAffected() int64 }
+	if final {
+		tag, err = tx.Exec(ctx, `
+			UPDATE tasks SET status = 'failed', lease_owner = NULL, lease_expires_at = NULL
+			WHERE id = $1 AND status = 'leased' AND lease_owner = $2`,
+			t.ID, workerID)
+	} else {
+		delay = backoffDelay(t.Attempt)
+		tag, err = tx.Exec(ctx, `
+			UPDATE tasks SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL,
+			       attempt = attempt + 1,
+			       visible_at = now() + make_interval(secs => $3)
+			WHERE id = $1 AND status = 'leased' AND lease_owner = $2`,
+			t.ID, workerID, delay.Seconds())
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, 0, errors.New("lost the lease: task is no longer owned by this worker")
+	}
+
+	payload := map[string]any{"error": stepErr.Error(), "attempt": t.Attempt, "final": final}
+	if err := appendEvent(ctx, tx, t.RunID, "STEP_FAILED", t.StepID, payload); err != nil {
+		return false, 0, err
+	}
+
+	if final {
+		if err := appendEvent(ctx, tx, t.RunID, "RUN_FAILED", "", nil); err != nil {
+			return false, 0, err
+		}
+		_, err = tx.Exec(ctx, `UPDATE runs SET status = 'failed' WHERE id = $1`, t.RunID)
+		if err != nil {
+			return false, 0, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, 0, err
+	}
+	return !final, delay, nil
+}
+
+// doStep is the pretend work. It can be made to fail on purpose:
+//
+//	FAIL_STEP=step2             step2 always fails
+//	FAIL_STEP=step2 FAIL_UNTIL=3  step2 fails on attempts 1 and 2, succeeds on attempt 3
+func doStep(ctx context.Context, t *Task) error {
+	select {
+	case <-time.After(stepDuration):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	if failStep := os.Getenv("FAIL_STEP"); failStep != "" && failStep == t.StepID {
+		failUntil := 1000
+		if v := os.Getenv("FAIL_UNTIL"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				failUntil = n
+			}
+		}
+		if t.Attempt < failUntil {
+			return fmt.Errorf("simulated failure of %s (attempt %d)", t.StepID, t.Attempt)
+		}
+	}
+	return nil
 }
 
 // startHeartbeat renews the lease every leaseDuration/3 while work is running.
@@ -211,44 +311,54 @@ func runWorker(ctx context.Context, pool *pgxpool.Pool, workerID string, heartbe
 			lastReap = time.Now()
 		}
 
-		taskID, runID, stepID, found, err := claimTask(ctx, pool, workerID)
+		t, err := claimTask(ctx, pool, workerID)
 		if err != nil {
 			log.Println("claim error:", err)
 			time.Sleep(time.Second)
 			continue
 		}
-		if !found {
+		if t == nil {
 			time.Sleep(time.Second)
 			continue
 		}
 
-		fmt.Println(workerID, "working on", stepID, "of run", runID)
+		fmt.Println(workerID, "working on", t.StepID, "of run", t.RunID, "(attempt", t.Attempt, ")")
 
 		workCtx, cancelWork := context.WithCancel(ctx)
 		stopHeartbeat := func() {}
 		if heartbeatOn {
-			stopHeartbeat = startHeartbeat(workCtx, pool, taskID, workerID, cancelWork)
+			stopHeartbeat = startHeartbeat(workCtx, pool, t.ID, workerID, cancelWork)
 		}
 
-		lostLease := false
-		select {
-		case <-time.After(stepDuration): // the pretend work finished
-		case <-workCtx.Done(): // the heartbeat says we lost the task
-			lostLease = true
-		}
+		stepErr := doStep(workCtx, t)
 		stopHeartbeat()
+		lost := workCtx.Err() != nil // only the heartbeat cancels workCtx before we do
 		cancelWork()
 
-		if lostLease {
-			fmt.Println(workerID, "lost the lease on", stepID, "- abandoning it")
+		if lost {
+			fmt.Println(workerID, "lost the lease on", t.StepID, "- abandoning it")
 			continue
 		}
 
-		if err := completeTask(ctx, pool, taskID, runID, stepID, workerID); err != nil {
+		if stepErr != nil {
+			retrying, delay, ferr := failTask(ctx, pool, t, workerID, stepErr)
+			if ferr != nil {
+				log.Println(workerID, "fail error:", ferr)
+				continue
+			}
+			if retrying {
+				fmt.Println(workerID, t.StepID, "failed:", stepErr, "- retry in", delay.Round(100*time.Millisecond))
+			} else {
+				fmt.Println(workerID, t.StepID, "failed for good after", t.Attempt, "attempts - run marked failed")
+			}
+			continue
+		}
+
+		if err := completeTask(ctx, pool, t, workerID); err != nil {
 			log.Println(workerID, "complete error:", err)
 			continue
 		}
-		fmt.Println(workerID, "completed", stepID, "of run", runID)
+		fmt.Println(workerID, "completed", t.StepID, "of run", t.RunID)
 	}
 }
 
@@ -289,15 +399,15 @@ func main() {
 		if len(os.Args) > 2 {
 			workerID = os.Args[2]
 		}
-		taskID, runID, stepID, found, err := claimTask(ctx, pool, workerID)
+		t, err := claimTask(ctx, pool, workerID)
 		if err != nil {
 			log.Fatal(err)
 		}
-		if !found {
+		if t == nil {
 			fmt.Println(workerID, "found no task to claim")
 			return
 		}
-		fmt.Println(workerID, "claimed task", taskID, "run", runID, "step", stepID)
+		fmt.Println(workerID, "claimed task", t.ID, "run", t.RunID, "step", t.StepID)
 		time.Sleep(10 * time.Second)
 
 	case "reap":
