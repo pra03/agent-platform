@@ -512,6 +512,26 @@ func main() {
 		heartbeatOn := os.Getenv("HEARTBEAT") != "off"
 		runWorker(context.Background(), pool, workerID, heartbeatOn)
 
+	case "chaos":
+		numRuns, numWorkers := 10, 3
+		if len(os.Args) > 2 {
+			if n, err := strconv.Atoi(os.Args[2]); err == nil {
+				numRuns = n
+			}
+		}
+		if len(os.Args) > 3 {
+			if n, err := strconv.Atoi(os.Args[3]); err == nil {
+				numWorkers = n
+			}
+		}
+		ok, err := runChaos(pool, numRuns, numWorkers, 6*time.Second, 4*time.Minute)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if !ok {
+			os.Exit(1)
+		}
+
 	default:
 		fmt.Println("unknown command:", os.Args[1])
 	}
