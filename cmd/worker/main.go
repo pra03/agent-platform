@@ -385,10 +385,12 @@ func startHeartbeat(ctx context.Context, pool *pgxpool.Pool, taskID uuid.UUID, w
 }
 
 func runWorker(ctx context.Context, pool *pgxpool.Pool, workerID string, heartbeatOn bool) {
-	fmt.Println(workerID, "started; heartbeat on:", heartbeatOn)
+	// REAPER=off switches the reaper off, to prove the chaos test can fail
+	reaperOn := os.Getenv("REAPER") != "off"
+	fmt.Println(workerID, "started; heartbeat on:", heartbeatOn, "reaper on:", reaperOn)
 	lastReap := time.Now()
 	for {
-		if time.Since(lastReap) > reapEvery {
+		if reaperOn && time.Since(lastReap) > reapEvery {
 			n, err := reapExpiredLeases(ctx, pool)
 			if err != nil {
 				log.Println("reap error:", err)
@@ -469,7 +471,7 @@ func main() {
 	}
 
 	if len(os.Args) < 2 {
-		fmt.Println("usage: go run ./cmd/worker create | claim <name> | reap | work <name>")
+		fmt.Println("usage: go run ./cmd/worker create | claim <name> | reap | work <name> | chaos [runs] [workers] [timeoutSeconds]")
 		return
 	}
 
@@ -513,7 +515,7 @@ func main() {
 		runWorker(context.Background(), pool, workerID, heartbeatOn)
 
 	case "chaos":
-		numRuns, numWorkers := 10, 3
+		numRuns, numWorkers, timeoutSecs := 10, 3, 240
 		if len(os.Args) > 2 {
 			if n, err := strconv.Atoi(os.Args[2]); err == nil {
 				numRuns = n
@@ -524,7 +526,12 @@ func main() {
 				numWorkers = n
 			}
 		}
-		ok, err := runChaos(pool, numRuns, numWorkers, 6*time.Second, 4*time.Minute)
+		if len(os.Args) > 4 {
+			if n, err := strconv.Atoi(os.Args[4]); err == nil {
+				timeoutSecs = n
+			}
+		}
+		ok, err := runChaos(pool, numRuns, numWorkers, 6*time.Second, time.Duration(timeoutSecs)*time.Second)
 		if err != nil {
 			log.Fatal(err)
 		}
