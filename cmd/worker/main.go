@@ -539,6 +539,13 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "serve":
+		addr := "127.0.0.1:8080"
+		if len(os.Args) > 2 {
+			addr = os.Args[2]
+		}
+		log.Fatal(serveView(pool, addr))
+
 	default:
 		fmt.Println("unknown command:", os.Args[1])
 	}
